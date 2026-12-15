@@ -1,37 +1,46 @@
 #include <Wire.h>
 
-const uint8_t ad5282_addresses[4] = {0x2C, 0x2E, 0x2D, 0x2F}; // os endereços do Dpot 2 e 3 aparentemente estão trocados na placa, o 2 é 10 e o 3 é 01
+// ===============================
+// MÁQUINA DE ESTADOS
+// ===============================
+enum SystemState {
+    STATE_CALIBRATION,
+    STATE_MEASUREMENT
+};
+
+SystemState currentState = STATE_CALIBRATION;
+
+const uint8_t ad5282_addresses[4] = {0x2C, 0x2E, 0x2D, 0x2F}; 
 
 // Mapeamento dos pinos ADC e DPots
-// A9 -> Dpot 0, A8 -> Dpot 1, ..., A2 -> Dpot 7
 const uint8_t ADC_PINS[8] = {A9, A8, A7, A6, A5, A4, A3, A2};
 
 // ===============================
 // AD5282 / DIVISOR
 // ===============================
-
 const float VDD = 5.79;             // VDD REAL do divisor
-const float ADC_REF = 5.00;         // Referência do ADC não alterar
-const float ADC_MAX = 1023.0;       // referencia do ADC não alterar
-const float ADC_DIVIDER_RATIO = 0.66; // proporção entre o Vsense e a entrada do ADC, medir empiricamente
+const float ADC_REF = 5.00;         // Referência do ADC
+const float ADC_MAX = 1023.0;       // Referência do ADC
+const float ADC_DIVIDER_RATIO = 0.66; // Proporção entre Vsense e entrada do ADC
 
 // AD5282 de 50 kΩ
-const float RAB = 50000.0; //valor maximo do Dpot
-const float RW  = 170.0;  //valor minimo do Dpot, medir impiricamente 
+const float RAB = 50000.0; // Valor máximo do Dpot
+const float RW  = 170.0;   // Valor mínimo do Dpot
 
 // ===============================
 // PARÂMETROS DO ALGORITMO
 // ===============================
-
 const uint8_t MAX_ITERATIONS = 2;
 const uint8_t CODE_TOLERANCE = 1;
 
-// Armazena os códigos atuais dos 8 DPots
-uint8_t currentCodes[8] = {128, 128, 128, 128, 128, 128, 128, 128};
+// Matriz de calibração: armazena os códigos de DPot para cada [MUX A][MUX B][Canal CH]
+// 4 x 8 x 8 = 256 bytes mantidos na RAM
+uint8_t calibratedCodes[4][8][8];
 
 // ===============================
-// ESCREVE NO AD5282
+// FUNÇÕES AUXILIARES DE HARDWARE
 // ===============================
+
 void setMux(uint8_t muxA, uint8_t muxB)
 {
     // MUX A: 2 bits
@@ -67,37 +76,22 @@ void setAD5282(uint8_t potIndex, uint8_t value)
     }
 }
 
-// ===============================
-// LEITURA SINCRONIZADA DO ADC
-// ===============================
-
 float readADC_Synchronized(uint8_t pin)
 {
     uint16_t highTimeTicks = ICR1;
 
-    // Se o pulso HIGH for menor que ~30 tiques (120 us), 
-    // a leitura analogRead (104 us) extrapola o tempo HIGH.
     if (highTimeTicks < 30)
     {
         return -1.0;
     }
 
-    // Alvo: Ponto médio do pulso HIGH
-    uint16_t target = (uint16_t)(highTimeTicks-4);
+    uint16_t target = (uint16_t)(highTimeTicks - 4);
 
-    // Espera início de um novo ciclo (estouro do TCNT1)
     while (TCNT1 > 10) { }
-
-    // Espera chegar ao ponto médio do pulso HIGH
     while (TCNT1 < target) { }
 
-    // Realiza a leitura analógica no pino desejado
     return (float)analogRead(pin);
 }
-
-// ===============================
-// CALCULA RESISTÊNCIA DO SENSOR
-// ===============================
 
 float calculateResistance(float Rref, float adc)
 {
@@ -113,10 +107,6 @@ float calculateResistance(float Rref, float adc)
     float Rs = Rref * Vdivisor / (VDD - Vdivisor);
     return Rs;
 }
-
-// ===============================
-// DPOT <-> RESISTÊNCIA
-// ===============================
 
 float dpotToResistance(uint8_t code)
 {
@@ -142,7 +132,6 @@ uint8_t resistanceToDpot(float resistance)
 
 void setup()
 {
-    // Aumentado para 115200 para reduzir o tempo de bloqueio de transmissão
     Serial.begin(115200);
 
     // Configuração MUX
@@ -165,15 +154,22 @@ void setup()
 
     Wire.begin();
 
-    // Inicializa todos os 8 DPots no valor central (128)
-    for (uint8_t i = 0; i < 8; i++)
+    // Inicializa toda a matriz de calibração com o valor central (128)
+    for (uint8_t a = 0; a < 4; a++)
     {
-        currentCodes[i] = 128;
-        setAD5282(i, currentCodes[i]);
+        for (uint8_t b = 0; b < 8; b++)
+        {
+            for (uint8_t ch = 0; ch < 8; ch++)
+            {
+                calibratedCodes[a][b][ch] = 128;
+            }
+        }
     }
 
     analogReference(DEFAULT);
     delay(100);
+
+    Serial.println(F("Iniciando no ESTADO DE CALIBRAÇÃO..."));
 }
 
 // ===============================
@@ -182,10 +178,9 @@ void setup()
 
 void loop()
 {
-    // ==========================================
+    // ------------------------------------------
     // 1. ATUALIZAÇÃO DO PWM
-    // ==========================================
-
+    // ------------------------------------------
     int potFreq = analogRead(A0);
     int potDuty = analogRead(A1);
 
@@ -199,93 +194,108 @@ void loop()
     OCR1A = duty * ICR1;
     OCR1B = OCR1A;
 
-
-    // ==========================================
+    // ------------------------------------------
     // 2. VARREDURA DOS 32 MUX
-    // ==========================================
-
+    // ------------------------------------------
     for (uint8_t muxA = 0; muxA < 4; muxA++)
     {
         for (uint8_t muxB = 0; muxB < 8; muxB++)
         {
-            // Seleciona a combinação atual
             setMux(muxA, muxB);
-
-            // Tempo para o circuito estabilizar
             delay(5);
-
-
-            // ==================================
-            // 3. PROCESSA OS 8 CANAIS
-            // ==================================
 
             float measuredRs[8];
             float measuredadc[8];
 
-            for (uint8_t ch = 0; ch < 8; ch++)
+            // ==========================================
+            // ESTADO 1: CALIBRAÇÃO ADAPTATIVA
+            // ==========================================
+            if (currentState == STATE_CALIBRATION)
             {
-                uint8_t pin = ADC_PINS[ch];
-
-                for (uint8_t iteration = 0;
-                     iteration < MAX_ITERATIONS;
-                     iteration++)
+                for (uint8_t ch = 0; ch < 8; ch++)
                 {
-                    float Rref = dpotToResistance(currentCodes[ch]);
+                    uint8_t pin = ADC_PINS[ch];
+                    uint8_t currentCode = calibratedCodes[muxA][muxB][ch];
+
+                    for (uint8_t iteration = 0; iteration < MAX_ITERATIONS; iteration++)
+                    {
+                        float Rref = dpotToResistance(currentCode);
+                        float adc = readADC_Synchronized(pin);
+
+                        if (adc < 0.0)
+                        {
+                            measuredRs[ch] = -1.0;
+                            break;
+                        }
+
+                        float Rs = calculateResistance(Rref, adc);
+
+                        if (Rs < 0.0)
+                        {
+                            measuredRs[ch] = -1.0;
+                            break;
+                        }
+
+                        measuredadc[ch] = adc;
+                        measuredRs[ch]  = Rs;
+
+                        uint8_t newCode = resistanceToDpot(Rs);
+
+                        if (abs((int)newCode - (int)currentCode) <= CODE_TOLERANCE)
+                        {
+                            currentCode = newCode;
+                            setAD5282(ch, currentCode);
+                            break;
+                        }
+
+                        currentCode = newCode;
+                        setAD5282(ch, currentCode);
+                        delay(10);
+                    }
+
+                    // Salva o valor otimizado na matriz de memória
+                    calibratedCodes[muxA][muxB][ch] = currentCode;
+                }
+            }
+            // ==========================================
+            // ESTADO 2: MEDIÇÃO APENAS (SEM ADAPTAÇÃO)
+            // ==========================================
+            else if (currentState == STATE_MEASUREMENT)
+            {
+                // Carrega os DPots pré-calibrados para esta combinação de MUX
+                for (uint8_t ch = 0; ch < 8; ch++)
+                {
+                    setAD5282(ch, calibratedCodes[muxA][muxB][ch]);
+                }
+                delay(2); // Tempo curto para estabilização dos DPots
+
+                // Mede cada canal sem reajustar os DPots
+                for (uint8_t ch = 0; ch < 8; ch++)
+                {
+                    uint8_t pin = ADC_PINS[ch];
+                    uint8_t code = calibratedCodes[muxA][muxB][ch];
+                    float Rref = dpotToResistance(code);
 
                     float adc = readADC_Synchronized(pin);
 
                     if (adc < 0.0)
                     {
                         measuredRs[ch] = -1.0;
-                        break;
                     }
-
-                    float Rs = calculateResistance(Rref, adc);
-
-                    if (Rs < 0.0)
+                    else
                     {
-                        measuredRs[ch] = -1.0;
-                        break;
+                        measuredRs[ch] = calculateResistance(Rref, adc);
                     }
-
-                    measuredadc[ch] = adc;
-                    measuredRs[ch] = Rs;
-
-                    uint8_t newCode = resistanceToDpot(Rs);
-
-
-                    // --------------------------
-                    // Verifica convergência
-                    // --------------------------
-
-                    if (abs((int)newCode -
-                            (int)currentCodes[ch]) <= CODE_TOLERANCE)
-                    {
-                        currentCodes[ch] = newCode;
-                        setAD5282(ch, currentCodes[ch]);
-                        break;
-                    }
-
-
-                    // --------------------------
-                    // Atualiza DPot
-                    // --------------------------
-
-                    currentCodes[ch] = newCode;
-                    setAD5282(ch, currentCodes[ch]);
-
-                    delay(10);
                 }
             }
 
-
-            // ==================================
-            // 4. MOSTRA RESULTADO
-            // ==================================
-
-            Serial.print(F("MUX A = "));
+            // ------------------------------------------
+            // IMPRESSÃO DOS RESULTADOS VIA SERIAL
+            // ------------------------------------------
+            Serial.print(F("["));
+            Serial.print(currentState == STATE_CALIBRATION ? F("CALIB") : F("MEDID"));
+            Serial.print(F("] MUX A = "));
             Serial.print(muxA);
-
             Serial.print(F(" | MUX B = "));
             Serial.println(muxB);
 
@@ -293,15 +303,23 @@ void loop()
             {
                 Serial.print(F("CH"));
                 Serial.print(ch);
-
                 Serial.print(F(" | Rs = "));
                 Serial.print(measuredRs[ch]);
-
                 Serial.print(F(" ohm | DPot = "));
-                Serial.println(currentCodes[ch]);
+                Serial.println(calibratedCodes[muxA][muxB][ch]);
             }
-
             Serial.println();
         }
+    }
+
+    // ------------------------------------------
+    // TRANSIÇÃO DE ESTADO APÓS 1 SWEEP COMPLETO
+    // ------------------------------------------
+    if (currentState == STATE_CALIBRATION)
+    {
+        currentState = STATE_MEASUREMENT;
+        Serial.println(F("============================================="));
+        Serial.println(F(" CALIBRAÇÃO CONCLUÍDA! ENTRANDO EM MEDIÇÃO   "));
+        Serial.println(F("=============================================\n"));
     }
 }
