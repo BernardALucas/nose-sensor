@@ -1,4 +1,7 @@
+import faulthandler
+import math
 import os
+import queue
 import threading
 import time
 from collections import deque
@@ -8,6 +11,10 @@ from tkinter import ttk
 import serial
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+
+# Enable low-level crash traceback logging to file
+_crash_log_file = open("crash_log.txt", "w", encoding="utf-8")
+faulthandler.enable(file=_crash_log_file)
 
 # Initial settings
 DEFAULT_PORT = "COM10"
@@ -22,24 +29,35 @@ NUM_CHANNELS = 8
 
 
 class BluetoothMonitorApp:
-    """GUI application to monitor, plot, and log resistance values from a 4x5 sensor matrix over Bluetooth."""
+    """Bidirectional GUI application to control, monitor, plot, and log a 4x5 sensor matrix over Bluetooth."""
 
     def __init__(self, root):
         self.root = root
         self.root.title("Resistance Monitor - 4x5 Matrix (160 Sensors)")
-        self.root.geometry("1240x760")
+        self.root.geometry("1260x780")
 
-        # Thread and synchronization control
+        # Thread-safe command queue and synchronization control
+        self.tx_queue = queue.Queue()
         self.read_thread = None
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
 
-        # Independent data structure: matrix_data[(row, col)]
+        # Shared state updated by worker thread and consumed strictly by main UI thread
         self.matrix_data = self._create_matrix_structure()
         self.selected_cell = (0, 0)
         self.last_received_coord = None
         self.pinned_sensors = []  # List of tuples (row, col, channel)
         self.has_new_data = False
+
+        self.status_state = ("Serial: Disconnected", "black")
+        self.arduino_mode_state = ("Arduino Mode: Waiting...", "#1d4ed8")
+        self.raw_log_text = "Waiting for data..."
+
+        # Cache last rendered UI strings/labels to avoid redundant Tk/Matplotlib redraws
+        self._rendered_status = None
+        self._rendered_mode = None
+        self._rendered_raw = None
+        self._last_legend_labels = None
 
         # Open CSV in append mode ('a') so existing records are preserved on reconnect
         file_exists = os.path.exists(CSV_FILE) and os.path.getsize(CSV_FILE) > 0
@@ -69,49 +87,93 @@ class BluetoothMonitorApp:
 
     def _build_ui(self):
         """Builds all Tkinter widgets and embeds the Matplotlib figure."""
-        # --- Top Bar: Connection & Plot Controls ---
-        top_frame = ttk.Frame(self.root, padding=10)
-        top_frame.pack(side=tk.TOP, fill=tk.X)
+        # --- Top Bar: Connection, Hardware Target Control & Plot Options ---
+        top_container = ttk.Frame(self.root, padding=(10, 8, 10, 6))
+        top_container.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(top_frame, text="COM Port:").pack(side=tk.LEFT, padx=(0, 5))
-        self.entry_port = ttk.Entry(top_frame, width=10)
+        # Row 1: Serial Connection & Status
+        row1 = ttk.Frame(top_container)
+        row1.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        ttk.Label(row1, text="COM Port:").pack(side=tk.LEFT, padx=(0, 5))
+        self.entry_port = ttk.Entry(row1, width=10)
         self.entry_port.insert(0, DEFAULT_PORT)
-        self.entry_port.pack(side=tk.LEFT, padx=(0, 10))
+        self.entry_port.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_reconnect = ttk.Button(
-            top_frame, text="Restart Connection", command=self.restart_connection
+            row1, text="Restart Connection", command=self.restart_connection
         )
-        self.btn_reconnect.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_reconnect.pack(side=tk.LEFT, padx=(0, 16))
+
+        self.lbl_status = ttk.Label(
+            row1, text="Serial: Disconnected", font=("Segoe UI", 10, "bold")
+        )
+        self.lbl_status.pack(side=tk.LEFT, padx=(0, 20))
+
+        self.lbl_arduino_mode = ttk.Label(
+            row1,
+            text="Arduino Mode: Waiting...",
+            font=("Segoe UI", 10, "bold"),
+            foreground="#1d4ed8",
+        )
+        self.lbl_arduino_mode.pack(side=tk.LEFT)
+
+        # Row 2: Hardware Measurement Target Dropdown & Plot Controls
+        row2 = ttk.Frame(top_container)
+        row2.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(
+            row2, text="Arduino Measure Target:", font=("Segoe UI", 9, "bold")
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        target_options = ["Sweep (All Cells)"] + [
+            f"M({r},{c})" for r in range(NUM_ROWS) for c in range(NUM_COLS)
+        ]
+        self.combo_target = ttk.Combobox(
+            row2,
+            values=target_options,
+            state="readonly",
+            width=18,
+            font=("Consolas", 9),
+        )
+        self.combo_target.set("Sweep (All Cells)")
+        self.combo_target.pack(side=tk.LEFT, padx=(0, 6))
+        self.combo_target.bind("<<ComboboxSelected>>", self.on_target_selected)
+
+        self.btn_apply_target = ttk.Button(
+            row2, text="Apply", width=7, command=self.on_target_selected
+        )
+        self.btn_apply_target.pack(side=tk.LEFT, padx=(0, 14))
+
+        self.btn_recalibrate = ttk.Button(
+            row2, text="Recalibrate DPots", command=self.trigger_recalibration
+        )
+        self.btn_recalibrate.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_clear = ttk.Button(
-            top_frame, text="Clear History", command=self.clear_history
+            row2, text="Clear History", command=self.clear_history
         )
         self.btn_clear.pack(side=tk.LEFT, padx=(0, 15))
 
         self.var_auto_follow = tk.BooleanVar(value=True)
         self.chk_auto_follow = ttk.Checkbutton(
-            top_frame,
+            row2,
             text="Auto-follow active cell",
             variable=self.var_auto_follow,
         )
-        self.chk_auto_follow.pack(side=tk.LEFT, padx=(0, 20))
-
-        self.lbl_status = ttk.Label(
-            top_frame, text="Status: Disconnected", font=("Segoe UI", 10, "bold")
-        )
-        self.lbl_status.pack(side=tk.LEFT)
+        self.chk_auto_follow.pack(side=tk.LEFT)
 
         # --- Main Body ---
         body_frame = ttk.Frame(self.root, padding=(10, 0, 10, 10))
         body_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        # Left Panel: 4x5 Matrix Grid + Active Cell Channels + Cross-Cell Comparison
+        # Left Panel: 4x5 View Grid + Active Cell Channels + Cross-Cell Comparison
         side_frame = ttk.Frame(body_frame)
         side_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
 
-        # 1) 4x5 Matrix Selector Grid
+        # 1) 4x5 View-Only Selector Grid
         matrix_frame = ttk.LabelFrame(
-            side_frame, text="Sensor Matrix (4 Rows x 5 Columns)", padding=8
+            side_frame, text="View Matrix Cell (Display Only)", padding=8
         )
         matrix_frame.pack(fill=tk.X, pady=(0, 8))
 
@@ -138,19 +200,19 @@ class BluetoothMonitorApp:
                     relief=tk.GROOVE,
                     bd=2,
                     cursor="hand2",
-                    command=lambda row=r, col=c: self.select_cell(row, col, manual=True),
+                    command=lambda row=r, col=c: self.select_view_cell(row, col, manual=True),
                 )
                 btn.grid(row=r + 1, column=c + 1, padx=2, pady=2)
                 self.matrix_buttons[(r, c)] = btn
 
         self.lbl_coord_info = ttk.Label(
             matrix_frame,
-            text="Selected: M(0,0) | Last read: (-, -)",
+            text="Viewing: M(0,0) | Last read: (-, -)",
             font=("Segoe UI", 8),
         )
         self.lbl_coord_info.pack(pady=(6, 0))
 
-        # 2) Current Readings for the 8 Channels of the Selected Cell
+        # 2) Current Readings for the 8 Channels of the Viewed Cell
         self.channels_frame = ttk.LabelFrame(
             side_frame, text="Cell Resistors M(0,0)", padding=8
         )
@@ -260,8 +322,65 @@ class BluetoothMonitorApp:
 
         self._update_matrix_appearance()
 
-    def select_cell(self, row, col, manual=False):
-        """Selects a specific matrix coordinate (row, col) to inspect its 8 channels."""
+    # ===============================
+    # THREAD-SAFE STATE SETTERS
+    # ===============================
+
+    def _set_status_state(self, text, color="black"):
+        with self.lock:
+            self.status_state = (text, color)
+
+    def _set_arduino_mode_state(self, text, color="#1d4ed8"):
+        with self.lock:
+            self.arduino_mode_state = (text, color)
+
+    def _set_raw_log_state(self, text):
+        with self.lock:
+            self.raw_log_text = text
+
+    # ===============================
+    # HARDWARE TARGET CONTROL (TX QUEUE)
+    # ===============================
+
+    def enqueue_serial_command(self, command):
+        """Queues an ASCII command to be sent safely by the serial worker thread."""
+        self.tx_queue.put(command)
+
+    def on_target_selected(self, _event=None):
+        """Handles dropdown selection to switch Arduino between full sweep and a single cell."""
+        selection = self.combo_target.get().strip()
+
+        if selection == "Sweep (All Cells)":
+            self.enqueue_serial_command("S\n")
+            self.var_auto_follow.set(True)
+            self._set_arduino_mode_state("Arduino Mode: Full Sweep (Requested)", "#1d4ed8")
+        elif selection.startswith("M(") and selection.endswith(")"):
+            coords = selection[2:-1].split(",")
+            if len(coords) == 2:
+                try:
+                    row = int(coords[0])
+                    col = int(coords[1])
+                    self.enqueue_serial_command(f"M,{row},{col}\n")
+                    self.var_auto_follow.set(False)
+                    self.select_view_cell(row, col, manual=False)
+                    self._set_arduino_mode_state(
+                        f"Arduino Mode: Single Cell M({row},{col}) (Requested)",
+                        "#15803d",
+                    )
+                except ValueError:
+                    pass
+
+    def trigger_recalibration(self):
+        """Queues a recalibration command ('C') for the Arduino DPots."""
+        self.enqueue_serial_command("C\n")
+        self._set_arduino_mode_state("Arduino Mode: Calibrating (Requested)...", "#d97706")
+
+    # ===============================
+    # VIEW-ONLY CELL SELECTION & PINS
+    # ===============================
+
+    def select_view_cell(self, row, col, manual=False):
+        """Changes which matrix cell is displayed on the UI without sending serial commands."""
         if manual:
             self.var_auto_follow.set(False)
         with self.lock:
@@ -316,7 +435,7 @@ class BluetoothMonitorApp:
             self.pinned_listbox.insert(tk.END, f"M({r},{c})-CH{ch}: {val_str}")
 
     def _update_matrix_appearance(self):
-        """Updates button colors in the 4x5 grid to reflect selected, active, and populated cells."""
+        """Updates button colors in the 4x5 grid to reflect viewed, active, and populated cells."""
         with self.lock:
             sel = self.selected_cell
             last = self.last_received_coord
@@ -343,33 +462,86 @@ class BluetoothMonitorApp:
 
         last_str = f"({last[0]}, {last[1]})" if last else "(-, -)"
         self.lbl_coord_info.config(
-            text=f"Selected: M({sel[0]},{sel[1]}) | Last read: {last_str}"
+            text=f"Viewing: M({sel[0]},{sel[1]}) | Last read: {last_str}"
         )
 
-    def _update_status(self, text, color="black"):
-        """Thread-safe helper to update the connection status label."""
-        self.root.after(0, lambda: self.lbl_status.config(text=text, foreground=color))
+    # ===============================
+    # SERIAL PACKET PARSING & LOOP
+    # ===============================
 
-    def _update_serial_log(self, text):
-        """Thread-safe helper to update the bottom diagnostic bar."""
-        self.root.after(0, lambda: self.lbl_raw.config(text=text))
+    def _handle_status_packet(self, parts):
+        """Updates shared state indicators based on STATUS messages sent by the Arduino."""
+        if len(parts) < 2:
+            return
+        code = parts[1].upper()
+        if code in ("INICIANDO_CALIBRACAO", "RECALIBRANDO"):
+            self._set_arduino_mode_state("Arduino Mode: Calibrating DPots...", "#d97706")
+        elif code == "CALIBRACAO_CONCLUIDA":
+            self._set_arduino_mode_state("Arduino Mode: Measurement Ready", "#15803d")
+        elif code == "MODO_SWEEP":
+            self._set_arduino_mode_state("Arduino Mode: Full Sweep", "#1d4ed8")
+        elif code == "MODO_FIXO" and len(parts) >= 4:
+            self._set_arduino_mode_state(
+                f"Arduino Mode: Single Cell M({parts[2]},{parts[3]})", "#15803d"
+            )
 
-    def _parse_line(self, line):
+    def _parse_data_line(self, line):
         """
-        Parses incoming Arduino packets in the format:
-        MEDID,Row,Col,CH0,CH1,CH2,CH3,CH4,CH5,CH6,CH7
+        Parses incoming Arduino packets strictly on the worker thread:
+        - STATUS,...
+        - CALIB,Row,Col,CH0..CH7
+        - MEDID,Row,Col,CH0..CH7
         """
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 11 or parts[0].upper() != "MEDID":
+        if not parts:
+            return None
+
+        header = parts[0].upper()
+        if header == "STATUS":
+            self._handle_status_packet(parts)
+            return None
+
+        if header not in ("MEDID", "CALIB") or len(parts) < 11:
             return None
 
         try:
             row = int(float(parts[1]))
             col = int(float(parts[2]))
             values = [float(parts[i]) for i in range(3, 11)]
-            return row, col, values, parts[1:11]
+            # Reject NaN or Inf values produced by serial line noise
+            if not all(math.isfinite(v) for v in values):
+                return None
+            return header, row, col, values, parts[1:11]
         except ValueError:
             return None
+
+    def _drain_tx_queue(self, ser):
+        """
+        Sends queued commands on the serial worker thread, coalescing rapid mode
+        changes so only the latest target command is transmitted.
+        """
+        latest_mode_cmd = None
+        recalibrate_cmd = False
+
+        while True:
+            try:
+                cmd = self.tx_queue.get_nowait()
+                if cmd.strip().upper() == "C":
+                    recalibrate_cmd = True
+                else:
+                    latest_mode_cmd = cmd
+            except queue.Empty:
+                break
+
+        if latest_mode_cmd is not None:
+            ser.write(latest_mode_cmd.encode("utf-8"))
+            ser.flush()
+            self._set_raw_log_state(f"Sent command: {latest_mode_cmd.strip()}")
+
+        if recalibrate_cmd:
+            ser.write(b"C\n")
+            ser.flush()
+            self._set_raw_log_state("Sent command: C")
 
     def close_current_connection(self):
         """Signals the background reader thread to stop and waits for it to release the port."""
@@ -381,13 +553,21 @@ class BluetoothMonitorApp:
         """Closes any active Bluetooth serial session and opens a fresh connection."""
         port = self.entry_port.get().strip()
         if not port:
-            self._update_status("Status: Enter a valid COM port", "red")
+            self._set_status_state("Serial: Enter a valid COM port", "red")
             return
 
         self.close_current_connection()
         self.stop_event.clear()
-        self._update_status(f"Status: Connecting to {port}...", "#d97706")
-        self._update_serial_log("Opening serial port...")
+
+        # Discard stale commands from previous session
+        while not self.tx_queue.empty():
+            try:
+                self.tx_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._set_status_state(f"Serial: Connecting to {port}...", "#d97706")
+        self._set_raw_log_state("Opening serial port...")
 
         self.read_thread = threading.Thread(
             target=self._serial_loop, args=(port,), daemon=True
@@ -395,20 +575,24 @@ class BluetoothMonitorApp:
         self.read_thread.start()
 
     def _serial_loop(self, port):
-        """Background worker that reads lines from the Bluetooth COM port and logs them to CSV."""
+        """Single-owner serial worker with zero direct Tkinter calls."""
         ser = None
         try:
-            ser = serial.Serial(port, BAUD_RATE, timeout=0.2)
+            ser = serial.Serial(port, BAUD_RATE, timeout=0.05)
             time.sleep(0.2)
             ser.reset_input_buffer()
 
             if self.stop_event.is_set():
                 return
 
-            self._update_status(f"Status: Connected ({port})", "green")
-            self._update_serial_log("Connected. Waiting for MEDID line...")
+            self._set_status_state(f"Serial: Connected ({port})", "green")
+            self._set_raw_log_state("Connected. Waiting for Arduino packets...")
 
             while not self.stop_event.is_set():
+                # 1. Flush any pending TX commands safely on this thread
+                self._drain_tx_queue(ser)
+
+                # 2. Read next incoming line from Arduino
                 raw = ser.readline()
                 if not raw:
                     continue
@@ -417,17 +601,28 @@ class BluetoothMonitorApp:
                 if not line:
                     continue
 
-                self._update_serial_log(f"Received: {line}")
+                self._set_raw_log_state(f"Received: {line}")
 
-                parsed = self._parse_line(line)
+                parsed = self._parse_data_line(line)
                 if parsed is not None:
-                    row, col, values, csv_fields = parsed
+                    pkt_type, row, col, values, csv_fields = parsed
+                    coord = (row, col)
 
+                    if pkt_type == "CALIB":
+                        with self.lock:
+                            self.last_received_coord = coord
+                            self.arduino_mode_state = (
+                                f"Arduino Mode: Calibrating M({row},{col})...",
+                                "#d97706",
+                            )
+                            self.has_new_data = True
+                        continue
+
+                    # Log calibrated measurements (MEDID) to CSV
                     self.csv_file.write(",".join(csv_fields) + "\n")
                     self.csv_file.flush()
 
                     with self.lock:
-                        coord = (row, col)
                         self.last_received_coord = coord
 
                         if coord in self.matrix_data:
@@ -444,12 +639,12 @@ class BluetoothMonitorApp:
 
         except serial.SerialException as e:
             if not self.stop_event.is_set():
-                self._update_status(f"Status: Failed to connect to {port}", "red")
-                self._update_serial_log(f"Serial Error: {e}")
+                self._set_status_state(f"Serial: Failed to connect to {port}", "red")
+                self._set_raw_log_state(f"Serial Error: {e}")
         except Exception as e:
             if not self.stop_event.is_set():
-                self._update_status(f"Status: Error ({e})", "red")
-                self._update_serial_log(f"Error: {e}")
+                self._set_status_state(f"Serial: Error ({e})", "red")
+                self._set_raw_log_state(f"Error: {e}")
         finally:
             if ser is not None and ser.is_open:
                 try:
@@ -470,101 +665,126 @@ class BluetoothMonitorApp:
             self.has_new_data = True
 
     def update_ui(self):
-        """Periodic Tkinter UI callback that refreshes numeric labels and redraws the plot."""
-        with self.lock:
-            needs_refresh = self.has_new_data
+        """Main-thread periodic callback that safely updates all Tkinter widgets and Matplotlib."""
+        try:
+            with self.lock:
+                status_info = self.status_state
+                mode_info = self.arduino_mode_state
+                raw_text = self.raw_log_text
+                needs_refresh = self.has_new_data
+
+                if needs_refresh:
+                    sel_r, sel_c = self.selected_cell
+                    cell = self.matrix_data[(sel_r, sel_c)]
+                    sel_current = list(cell["current"])
+                    sel_series = [list(buf) for buf in cell["history"]]
+
+                    pinned = list(self.pinned_sensors)
+                    pinned_series = [
+                        (
+                            r,
+                            c,
+                            ch,
+                            list(self.matrix_data[(r, c)]["history"][ch]),
+                            self.matrix_data[(r, c)]["current"][ch],
+                        )
+                        for (r, c, ch) in pinned
+                    ]
+                    self.has_new_data = False
+
+            # Update status labels only when changed
+            if status_info != self._rendered_status:
+                self.lbl_status.config(text=status_info[0], foreground=status_info[1])
+                self._rendered_status = status_info
+
+            if mode_info != self._rendered_mode:
+                self.lbl_arduino_mode.config(text=mode_info[0], foreground=mode_info[1])
+                self._rendered_mode = mode_info
+
+            if raw_text != self._rendered_raw:
+                self.lbl_raw.config(text=raw_text)
+                self._rendered_raw = raw_text
+
             if needs_refresh:
-                sel_r, sel_c = self.selected_cell
-                cell = self.matrix_data[(sel_r, sel_c)]
-                sel_current = list(cell["current"])
-                sel_series = [list(buf) for buf in cell["history"]]
+                self._update_matrix_appearance()
+                self.channels_frame.config(text=f"Cell Resistors M({sel_r},{sel_c})")
 
-                pinned = list(self.pinned_sensors)
-                pinned_series = [
-                    (
-                        r,
-                        c,
-                        ch,
-                        list(self.matrix_data[(r, c)]["history"][ch]),
-                        self.matrix_data[(r, c)]["current"][ch],
-                    )
-                    for (r, c, ch) in pinned
-                ]
-                self.has_new_data = False
-
-        if needs_refresh:
-            self._update_matrix_appearance()
-            self.channels_frame.config(text=f"Cell Resistors M({sel_r},{sel_c})")
-
-            # Update numeric readouts for the 8 channels of the selected cell
-            for i in range(NUM_CHANNELS):
-                val = sel_current[i]
-                if val is not None:
-                    self.value_labels[i].config(text=f"{val:.2f}")
-                else:
-                    self.value_labels[i].config(text="--")
-
-                is_pinned = (sel_r, sel_c, i) in pinned
-                self.pin_buttons[i].config(text="✓" if is_pinned else "📌")
-
-            # Reset all plot lines before drawing active series
-            for line in self.lines:
-                line.set_visible(False)
-                line.set_data([], [])
-
-            legend_handles = []
-            legend_labels = []
-
-            if pinned_series:
-                # Comparison Mode: plot pinned sensors across any matrix coordinates
-                self.ax.set_title("Comparison of Pinned Matrix Resistors")
-                self.pinned_listbox.delete(0, tk.END)
-
-                for idx, (r, c, ch, series, curr_val) in enumerate(pinned_series):
-                    val_str = f"{curr_val:.2f}" if curr_val is not None else "--"
-                    name = f"M({r},{c})-CH{ch}"
-                    self.pinned_listbox.insert(tk.END, f"{name}: {val_str}")
-
-                    if series:
-                        line = self.lines[idx]
-                        line.set_data(range(len(series)), series)
-                        line.set_label(name)
-                        line.set_visible(True)
-                        legend_handles.append(line)
-                        legend_labels.append(name)
-            else:
-                # Single-Cell Mode: plot visible channels for coordinate M(sel_r, sel_c)
-                self.ax.set_title(
-                    f"Resistance Variation — Cell M({sel_r},{sel_c})"
-                )
                 for i in range(NUM_CHANNELS):
-                    if sel_series[i] and self.visibility_vars[i].get():
-                        name = f"M({sel_r},{sel_c})-CH{i}"
-                        line = self.lines[i]
-                        line.set_data(range(len(sel_series[i])), sel_series[i])
-                        line.set_label(name)
-                        line.set_visible(True)
-                        legend_handles.append(line)
-                        legend_labels.append(name)
+                    val = sel_current[i]
+                    if val is not None:
+                        self.value_labels[i].config(text=f"{val:.2f}")
+                    else:
+                        self.value_labels[i].config(text="--")
 
-            if legend_handles:
-                self.ax.legend(
-                    legend_handles, legend_labels, loc="upper left", ncol=3, fontsize=8
-                )
-            elif self.ax.get_legend() is not None:
-                self.ax.get_legend().remove()
+                    is_pinned = (sel_r, sel_c, i) in pinned
+                    self.pin_buttons[i].config(text="✓" if is_pinned else "📌")
 
-            self.ax.relim(visible_only=True)
-            self.ax.autoscale_view()
-            self.canvas.draw_idle()
+                for line in self.lines:
+                    line.set_visible(False)
+                    line.set_data([], [])
 
-        self.root.after(100, self.update_ui)
+                legend_handles = []
+                legend_labels = []
+
+                if pinned_series:
+                    self.ax.set_title("Comparison of Pinned Matrix Resistors")
+                    self.pinned_listbox.delete(0, tk.END)
+
+                    for idx, (r, c, ch, series, curr_val) in enumerate(pinned_series):
+                        val_str = f"{curr_val:.2f}" if curr_val is not None else "--"
+                        name = f"M({r},{c})-CH{ch}"
+                        self.pinned_listbox.insert(tk.END, f"{name}: {val_str}")
+
+                        if series:
+                            line = self.lines[idx]
+                            line.set_data(range(len(series)), series)
+                            line.set_label(name)
+                            line.set_visible(True)
+                            legend_handles.append(line)
+                            legend_labels.append(name)
+                else:
+                    self.ax.set_title(
+                        f"Resistance Variation — Cell M({sel_r},{sel_c})"
+                    )
+                    for i in range(NUM_CHANNELS):
+                        if sel_series[i] and self.visibility_vars[i].get():
+                            name = f"M({sel_r},{sel_c})-CH{i}"
+                            line = self.lines[i]
+                            line.set_data(range(len(sel_series[i])), sel_series[i])
+                            line.set_label(name)
+                            line.set_visible(True)
+                            legend_handles.append(line)
+                            legend_labels.append(name)
+
+                # Rebuild Matplotlib legend only when visible curve names change
+                if legend_labels != self._last_legend_labels:
+                    if legend_handles:
+                        self.ax.legend(
+                            legend_handles,
+                            legend_labels,
+                            loc="upper left",
+                            ncol=3,
+                            fontsize=8,
+                        )
+                    elif self.ax.get_legend() is not None:
+                        self.ax.get_legend().remove()
+                    self._last_legend_labels = list(legend_labels)
+
+                self.ax.relim(visible_only=True)
+                self.ax.autoscale_view()
+                self.canvas.draw_idle()
+        finally:
+            self.root.after(120, self.update_ui)
 
     def on_close(self):
         """Gracefully closes the serial port and CSV file when exiting the window."""
         self.close_current_connection()
         try:
             self.csv_file.close()
+        except Exception:
+            pass
+        try:
+            _crash_log_file.close()
         except Exception:
             pass
         self.root.destroy()
