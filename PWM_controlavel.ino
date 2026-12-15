@@ -1,16 +1,29 @@
 #include <Wire.h>
 
 // ===============================
-// MÁQUINA DE ESTADOS
+// MÁQUINA DE ESTADOS E MODOS
 // ===============================
 enum SystemState {
     STATE_CALIBRATION,
     STATE_MEASUREMENT
 };
 
-SystemState currentState = STATE_CALIBRATION;
+enum MeasureMode {
+    MODE_SWEEP,   // Varredura contínua de toda a matriz
+    MODE_SINGLE   // Medição contínua apenas na coordenada selecionada
+};
 
-const uint8_t ad5282_addresses[4] = {0x2C, 0x2E, 0x2D, 0x2F}; 
+SystemState currentState = STATE_CALIBRATION;
+MeasureMode measureMode  = MODE_SINGLE;
+
+// Coordenada alvo para o modo fixo (MODE_SINGLE)
+uint8_t targetMuxA = 0; // 0 a 3 (Linhas)
+uint8_t targetMuxB = 0; // 0 a 5 (Colunas)
+
+// Flag para interromper a varredura imediatamente ao receber comando
+bool abortSweep = false;
+
+const uint8_t ad5282_addresses[4] = {0x2C, 0x2E, 0x2D, 0x2F};
 
 // Mapeamento dos pinos ADC e DPots
 const uint8_t ADC_PINS[8] = {A9, A8, A7, A6, A5, A4, A3, A2};
@@ -18,9 +31,9 @@ const uint8_t ADC_PINS[8] = {A9, A8, A7, A6, A5, A4, A3, A2};
 // ===============================
 // AD5282 / DIVISOR
 // ===============================
-const float VDD = 5.79;             // VDD REAL do divisor
-const float ADC_REF = 5.00;         // Referência do ADC
-const float ADC_MAX = 1023.0;       // Referência do ADC
+const float VDD = 5.79;               // VDD REAL do divisor
+const float ADC_REF = 5.00;           // Referência do ADC
+const float ADC_MAX = 1023.0;         // Resolução máxima do ADC (10 bits)
 const float ADC_DIVIDER_RATIO = 0.66; // Proporção entre Vsense e entrada do ADC
 
 // AD5282 de 50 kΩ
@@ -127,6 +140,218 @@ uint8_t resistanceToDpot(float resistance)
 }
 
 // ===============================
+// COMUNICAÇÃO BLUETOOTH (Serial1)
+// ===============================
+
+void parseCommand(const char* cmd)
+{
+    if (cmd[0] == 'M' || cmd[0] == 'm')
+    {
+        int newA = -1;
+        int newB = -1;
+
+        // Aceita formatos "M,2,3" ou "M2,3"
+        if (sscanf(cmd + 1, ",%d,%d", &newA, &newB) == 2 ||
+            sscanf(cmd + 1, "%d,%d", &newA, &newB) == 2)
+        {
+            if (newA >= 0 && newA < 4 && newB >= 0 && newB < 8)
+            {
+                targetMuxA  = (uint8_t)newA;
+                targetMuxB  = (uint8_t)newB;
+                measureMode = MODE_SINGLE;
+                abortSweep  = true;
+
+                Serial.print(F("\n[BT] Modo FIXO selecionado -> MUX A="));
+                Serial.print(targetMuxA);
+                Serial.print(F(", MUX B="));
+                Serial.println(targetMuxB);
+
+                Serial1.print(F("STATUS,MODO_FIXO,"));
+                Serial1.print(targetMuxA);
+                Serial1.print(F(","));
+                Serial1.println(targetMuxB);
+            }
+        }
+    }
+}
+
+void processBluetoothCommands()
+{
+    static char cmdBuffer[24];
+    static uint8_t cmdIndex = 0;
+
+    while (Serial1.available() > 0)
+    {
+        char c = (char)Serial1.read();
+
+        if (c == '\r') continue;
+
+        // Comandos imediatos de 1 caractere ('C' = Calibrar, 'S' = Sweep)
+        if (cmdIndex == 0 && (c == 'C' || c == 'c'))
+        {
+            currentState = STATE_CALIBRATION;
+            abortSweep   = true;
+            Serial.println(F("\n[BT] Comando de RECALIBRAÇÃO recebido!"));
+            Serial1.println(F("STATUS,RECALIBRANDO"));
+            continue;
+        }
+        if (cmdIndex == 0 && (c == 'S' || c == 's'))
+        {
+            measureMode = MODE_SWEEP;
+            Serial.println(F("\n[BT] Modo VARREDURA (SWEEP) ativado!"));
+            Serial1.println(F("STATUS,MODO_SWEEP"));
+            continue;
+        }
+
+        // Acumula comandos multi-caractere até '\n' (ex: "M,1,2\n")
+        if (c == '\n')
+        {
+            cmdBuffer[cmdIndex] = '\0';
+            if (cmdIndex > 0)
+            {
+                parseCommand(cmdBuffer);
+            }
+            cmdIndex = 0;
+        }
+        else if (cmdIndex < sizeof(cmdBuffer) - 1)
+        {
+            cmdBuffer[cmdIndex++] = c;
+        }
+    }
+}
+
+// ===============================
+// ROTINA DE CALIBRAÇÃO / MEDIÇÃO DE UMA CÉLULA
+// ===============================
+
+void processCell(uint8_t muxA, uint8_t muxB)
+{
+    setMux(muxA, muxB);
+    delay(5);
+
+    float measuredRs[8];
+
+    // ==========================================
+    // ESTADO 1: CALIBRAÇÃO ADAPTATIVA
+    // ==========================================
+    if (currentState == STATE_CALIBRATION)
+    {
+        for (uint8_t ch = 0; ch < 8; ch++)
+        {
+            uint8_t pin = ADC_PINS[ch];
+            uint8_t currentCode = calibratedCodes[muxA][muxB][ch];
+            measuredRs[ch] = -1.0;
+
+            for (uint8_t iteration = 0; iteration < MAX_ITERATIONS; iteration++)
+            {
+                float Rref = dpotToResistance(currentCode);
+                float adc  = readADC_Synchronized(pin);
+
+                if (adc < 0.0)
+                {
+                    measuredRs[ch] = -1.0;
+                    break;
+                }
+
+                float Rs = calculateResistance(Rref, adc);
+
+                if (Rs < 0.0)
+                {
+                    measuredRs[ch] = -1.0;
+                    break;
+                }
+
+                measuredRs[ch] = Rs;
+
+                uint8_t newCode = resistanceToDpot(Rs);
+
+                if (abs((int)newCode - (int)currentCode) <= CODE_TOLERANCE)
+                {
+                    currentCode = newCode;
+                    setAD5282(ch, currentCode);
+                    break;
+                }
+
+                currentCode = newCode;
+                setAD5282(ch, currentCode);
+                delay(10);
+            }
+
+            // Salva o valor otimizado na matriz de memória
+            calibratedCodes[muxA][muxB][ch] = currentCode;
+        }
+    }
+    // ==========================================
+    // ESTADO 2: MEDIÇÃO APENAS (SEM ADAPTAÇÃO)
+    // ==========================================
+    else if (currentState == STATE_MEASUREMENT)
+    {
+        // Carrega os DPots pré-calibrados para esta combinação de MUX
+        for (uint8_t ch = 0; ch < 8; ch++)
+        {
+            setAD5282(ch, calibratedCodes[muxA][muxB][ch]);
+        }
+        delay(2); // Tempo curto para estabilização dos DPots
+
+        // Mede cada canal sem reajustar os DPots
+        for (uint8_t ch = 0; ch < 8; ch++)
+        {
+            uint8_t pin  = ADC_PINS[ch];
+            uint8_t code = calibratedCodes[muxA][muxB][ch];
+            float Rref   = dpotToResistance(code);
+
+            float adc = readADC_Synchronized(pin);
+
+            if (adc < 0.0)
+            {
+                measuredRs[ch] = -1.0;
+            }
+            else
+            {
+                measuredRs[ch] = calculateResistance(Rref, adc);
+            }
+        }
+    }
+
+    // ------------------------------------------
+    // IMPRESSÃO DOS RESULTADOS VIA SERIAL USB
+    // ------------------------------------------
+    Serial.print(F("["));
+    Serial.print(currentState == STATE_CALIBRATION ? F("CALIB") : F("MEDID"));
+    Serial.print(F("] MUX A = "));
+    Serial.print(muxA);
+    Serial.print(F(" | MUX B = "));
+    Serial.println(muxB);
+
+    for (uint8_t ch = 0; ch < 8; ch++)
+    {
+        Serial.print(F("CH"));
+        Serial.print(ch);
+        Serial.print(F(" | Rs = "));
+        Serial.print(measuredRs[ch]);
+        Serial.print(F(" ohm | DPot = "));
+        Serial.println(calibratedCodes[muxA][muxB][ch]);
+    }
+    Serial.println();
+
+    // ------------------------------------------
+    // ENVIO ESTRUTURADO CSV (BLUETOOTH / Serial1)
+    // Formato: ESTADO, MUX_A, MUX_B, Rs0..Rs7
+    // ------------------------------------------
+    Serial1.print(currentState == STATE_CALIBRATION ? F("CALIB,") : F("MEDID,"));
+    Serial1.print(muxA);
+    Serial1.print(F(","));
+    Serial1.print(muxB);
+
+    for (uint8_t ch = 0; ch < 8; ch++)
+    {
+        Serial1.print(F(","));
+        Serial1.print(measuredRs[ch], 2);
+    }
+    Serial1.println();
+}
+
+// ===============================
 // SETUP
 // ===============================
 
@@ -170,7 +395,7 @@ void setup()
     analogReference(DEFAULT);
     delay(100);
 
-    Serial.println(F("Iniciando no ESTADO DE CALIBRAÇÃO..."));
+    Serial.println(F("Iniciando no ESTADO DE CALIBRAÇÃO (Sweep completo)..."));
     Serial1.println(F("STATUS,INICIANDO_CALIBRACAO"));
 }
 
@@ -180,19 +405,8 @@ void setup()
 
 void loop()
 {
+    processBluetoothCommands();
 
-  if (Serial1.available() > 0)
-    {
-        char command = Serial1.read();
-        
-        // Envie 'C' ou 'c' pelo computador para forçar uma nova calibração
-        if (command == 'C' || command == 'c')
-        {
-            currentState = STATE_CALIBRATION;
-            Serial.println(F("\n[BT] Comando de RECALIBRAÇÃO recebido via Bluetooth!"));
-            Serial1.println(F("STATUS,RECALIBRANDO"));
-        }
-    }
     // ------------------------------------------
     // 1. ATUALIZAÇÃO DO PWM
     // ------------------------------------------
@@ -210,150 +424,39 @@ void loop()
     OCR1B = OCR1A;
 
     // ------------------------------------------
-    // 2. VARREDURA DOS 32 MUX
+    // 2. EXECUÇÃO DA CALIBRAÇÃO OU MEDIÇÃO
     // ------------------------------------------
-    for (uint8_t muxA = 0; muxA < 4; muxA++)
+    abortSweep = false;
+
+    // A calibração sempre varre toda a matriz (4 x 8);
+    // A medição varre tudo se estiver em MODE_SWEEP.
+    if (currentState == STATE_CALIBRATION || measureMode == MODE_SWEEP)
     {
-        for (uint8_t muxB = 0; muxB < 8; muxB++)
+        for (uint8_t muxA = 0; muxA < 4; muxA++)
         {
-            setMux(muxA, muxB);
-            delay(5);
-
-            float measuredRs[8];
-            float measuredadc[8];
-
-            // ==========================================
-            // ESTADO 1: CALIBRAÇÃO ADAPTATIVA
-            // ==========================================
-            if (currentState == STATE_CALIBRATION)
+            for (uint8_t muxB = 0; muxB < 5; muxB++)
             {
-                for (uint8_t ch = 0; ch < 8; ch++)
-                {
-                    uint8_t pin = ADC_PINS[ch];
-                    uint8_t currentCode = calibratedCodes[muxA][muxB][ch];
+                processBluetoothCommands();
+                if (abortSweep) break;
 
-                    for (uint8_t iteration = 0; iteration < MAX_ITERATIONS; iteration++)
-                    {
-                        float Rref = dpotToResistance(currentCode);
-                        float adc = readADC_Synchronized(pin);
-
-                        if (adc < 0.0)
-                        {
-                            measuredRs[ch] = -1.0;
-                            break;
-                        }
-
-                        float Rs = calculateResistance(Rref, adc);
-
-                        if (Rs < 0.0)
-                        {
-                            measuredRs[ch] = -1.0;
-                            break;
-                        }
-
-                        measuredadc[ch] = adc;
-                        measuredRs[ch]  = Rs;
-
-                        uint8_t newCode = resistanceToDpot(Rs);
-
-                        if (abs((int)newCode - (int)currentCode) <= CODE_TOLERANCE)
-                        {
-                            currentCode = newCode;
-                            setAD5282(ch, currentCode);
-                            break;
-                        }
-
-                        currentCode = newCode;
-                        setAD5282(ch, currentCode);
-                        delay(10);
-                    }
-
-                    // Salva o valor otimizado na matriz de memória
-                    calibratedCodes[muxA][muxB][ch] = currentCode;
-                }
+                processCell(muxA, muxB);
             }
-            // ==========================================
-            // ESTADO 2: MEDIÇÃO APENAS (SEM ADAPTAÇÃO)
-            // ==========================================
-            else if (currentState == STATE_MEASUREMENT)
-            {
-                // Carrega os DPots pré-calibrados para esta combinação de MUX
-                for (uint8_t ch = 0; ch < 8; ch++)
-                {
-                    setAD5282(ch, calibratedCodes[muxA][muxB][ch]);
-                }
-                delay(2); // Tempo curto para estabilização dos DPots
+            if (abortSweep) break;
+        }
 
-                // Mede cada canal sem reajustar os DPots
-                for (uint8_t ch = 0; ch < 8; ch++)
-                {
-                    uint8_t pin = ADC_PINS[ch];
-                    uint8_t code = calibratedCodes[muxA][muxB][ch];
-                    float Rref = dpotToResistance(code);
-
-                    float adc = readADC_Synchronized(pin);
-
-                    if (adc < 0.0)
-                    {
-                        measuredRs[ch] = -1.0;
-                    }
-                    else
-                    {
-                        measuredRs[ch] = calculateResistance(Rref, adc);
-                    }
-                }
-            }
-
-            // ------------------------------------------
-            // IMPRESSÃO DOS RESULTADOS VIA SERIAL
-            // ------------------------------------------
-            Serial.print(F("["));
-            Serial.print(currentState == STATE_CALIBRATION ? F("CALIB") : F("MEDID"));
-            Serial.print(F("] MUX A = "));
-            Serial.print(muxA);
-            Serial.print(F(" | MUX B = "));
-            Serial.println(muxB);
-
-            for (uint8_t ch = 0; ch < 8; ch++)
-            {
-                Serial.print(F("CH"));
-                Serial.print(ch);
-                Serial.print(F(" | Rs = "));
-                Serial.print(measuredRs[ch]);
-                Serial.print(F(" ohm | DPot = "));
-                Serial.println(calibratedCodes[muxA][muxB][ch]);
-            }
-            Serial.println();
-            // ------------------------------------------
-            // 4. ENVIO ESTRUTURADO CSV (BLUETOOTH / Serial1)
-            // Formato: ESTADO, MUX_A, MUX_B, Rs0, Rs1, Rs2, Rs3, Rs4, Rs5, Rs6, Rs7
-            // ------------------------------------------
-            Serial1.print(currentState == STATE_CALIBRATION ? F("CALIB,") : F("MEDID,"));
-            Serial1.print(muxA);
-            Serial1.print(F(","));
-            Serial1.print(muxB);
-            
-            for (uint8_t ch = 0; ch < 8; ch++)
-            {
-                Serial1.print(F(","));
-                Serial1.print(measuredRs[ch], 2); // Envia a resistência com 2 casas decimais
-            }
-            Serial1.println(); // Fim de linha da transmissão
-
-
+        // Conclui a calibração somente se a varredura não foi interrompida
+        if (currentState == STATE_CALIBRATION && !abortSweep)
+        {
+            currentState = STATE_MEASUREMENT;
+            Serial.println(F("============================================="));
+            Serial.println(F(" CALIBRAÇÃO CONCLUÍDA! ENTRANDO EM MEDIÇÃO   "));
+            Serial.println(F("=============================================\n"));
+            Serial1.println(F("STATUS,CALIBRACAO_CONCLUIDA"));
         }
     }
-
-    // ------------------------------------------
-    // TRANSIÇÃO DE ESTADO APÓS 1 SWEEP COMPLETO
-    // ------------------------------------------
-    if (currentState == STATE_CALIBRATION)
+    else if (measureMode == MODE_SINGLE)
     {
-        currentState = STATE_MEASUREMENT;
-        Serial.println(F("============================================="));
-        Serial.println(F(" CALIBRAÇÃO CONCLUÍDA! ENTRANDO EM MEDIÇÃO   "));
-        Serial.println(F("=============================================\n"));
-        // [BLUETOOTH] Notifica fim da calibração para o PC
-        Serial1.println(F("STATUS,CALIBRACAO_CONCLUIDA"));
+        // Mede continuamente apenas a coordenada selecionada pelo Bluetooth
+        processCell(targetMuxA, targetMuxB);
     }
 }
