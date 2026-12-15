@@ -132,7 +132,8 @@ uint8_t resistanceToDpot(float resistance)
 
 void setup()
 {
-    Serial.begin(115200);
+    Serial.begin(9600);
+    Serial1.begin(9600);
 
     // Configuração MUX
     pinMode(45, OUTPUT); pinMode(47, OUTPUT); pinMode(49, OUTPUT);
@@ -170,6 +171,7 @@ void setup()
     delay(100);
 
     Serial.println(F("Iniciando no ESTADO DE CALIBRAÇÃO..."));
+    Serial1.println(F("STATUS,INICIANDO_CALIBRACAO"));
 }
 
 // ===============================
@@ -178,6 +180,19 @@ void setup()
 
 void loop()
 {
+
+  if (Serial1.available() > 0)
+    {
+        char command = Serial1.read();
+        
+        // Envie 'C' ou 'c' pelo computador para forçar uma nova calibração
+        if (command == 'C' || command == 'c')
+        {
+            currentState = STATE_CALIBRATION;
+            Serial.println(F("\n[BT] Comando de RECALIBRAÇÃO recebido via Bluetooth!"));
+            Serial1.println(F("STATUS,RECALIBRANDO"));
+        }
+    }
     // ------------------------------------------
     // 1. ATUALIZAÇÃO DO PWM
     // ------------------------------------------
@@ -309,6 +324,23 @@ void loop()
                 Serial.println(calibratedCodes[muxA][muxB][ch]);
             }
             Serial.println();
+            // ------------------------------------------
+            // 4. ENVIO ESTRUTURADO CSV (BLUETOOTH / Serial1)
+            // Formato: ESTADO, MUX_A, MUX_B, Rs0, Rs1, Rs2, Rs3, Rs4, Rs5, Rs6, Rs7
+            // ------------------------------------------
+            Serial1.print(currentState == STATE_CALIBRATION ? F("CALIB,") : F("MEDID,"));
+            Serial1.print(muxA);
+            Serial1.print(F(","));
+            Serial1.print(muxB);
+            
+            for (uint8_t ch = 0; ch < 8; ch++)
+            {
+                Serial1.print(F(","));
+                Serial1.print(measuredRs[ch], 2); // Envia a resistência com 2 casas decimais
+            }
+            Serial1.println(); // Fim de linha da transmissão
+
+
         }
     }
 
@@ -321,5 +353,7 @@ void loop()
         Serial.println(F("============================================="));
         Serial.println(F(" CALIBRAÇÃO CONCLUÍDA! ENTRANDO EM MEDIÇÃO   "));
         Serial.println(F("=============================================\n"));
+        // [BLUETOOTH] Notifica fim da calibração para o PC
+        Serial1.println(F("STATUS,CALIBRACAO_CONCLUIDA"));
     }
 }
