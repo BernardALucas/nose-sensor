@@ -9,16 +9,17 @@ enum SystemState {
 };
 
 enum MeasureMode {
-    MODE_SWEEP,   // Varredura contínua de toda a matriz
+    MODE_SWEEP,   // Varredura contínua de toda a matriz (4x5)
+    MODE_COLUMN,  // Varredura contínua apenas das 4 linhas de uma coluna (MUX B)
     MODE_SINGLE   // Medição contínua apenas na coordenada selecionada
 };
 
 SystemState currentState = STATE_CALIBRATION;
 MeasureMode measureMode  = MODE_SINGLE;
 
-// Coordenada alvo para o modo fixo (MODE_SINGLE)
+// Coordenada alvo para os modos fixo (MODE_SINGLE) e coluna (MODE_COLUMN)
 uint8_t targetMuxA = 0; // 0 a 3 (Linhas)
-uint8_t targetMuxB = 0; // 0 a 5 (Colunas)
+uint8_t targetMuxB = 0; // 0 a 4 (Colunas)
 
 // Flag para interromper a varredura imediatamente ao receber comando
 bool abortSweep = false;
@@ -145,16 +146,16 @@ uint8_t resistanceToDpot(float resistance)
 
 void parseCommand(const char* cmd)
 {
+    // Comando de célula única: "M,2,3" ou "M2,3"
     if (cmd[0] == 'M' || cmd[0] == 'm')
     {
         int newA = -1;
         int newB = -1;
 
-        // Aceita formatos "M,2,3" ou "M2,3"
         if (sscanf(cmd + 1, ",%d,%d", &newA, &newB) == 2 ||
             sscanf(cmd + 1, "%d,%d", &newA, &newB) == 2)
         {
-            if (newA >= 0 && newA < 4 && newB >= 0 && newB < 8)
+            if (newA >= 0 && newA < 4 && newB >= 0 && newB < 5)
             {
                 targetMuxA  = (uint8_t)newA;
                 targetMuxB  = (uint8_t)newB;
@@ -173,6 +174,28 @@ void parseCommand(const char* cmd)
             }
         }
     }
+    // Comando de varredura de coluna: "B,2" ou "B2"
+    else if (cmd[0] == 'B' || cmd[0] == 'b')
+    {
+        int newB = -1;
+
+        if (sscanf(cmd + 1, ",%d", &newB) == 1 ||
+            sscanf(cmd + 1, "%d", &newB) == 1)
+        {
+            if (newB >= 0 && newB < 5)
+            {
+                targetMuxB  = (uint8_t)newB;
+                measureMode = MODE_COLUMN;
+                abortSweep  = true;
+
+                Serial.print(F("\n[BT] Modo COLUNA selecionado -> MUX B="));
+                Serial.println(targetMuxB);
+
+                Serial1.print(F("STATUS,MODO_COLUNA,"));
+                Serial1.println(targetMuxB);
+            }
+        }
+    }
 }
 
 void processBluetoothCommands()
@@ -186,7 +209,7 @@ void processBluetoothCommands()
 
         if (c == '\r') continue;
 
-        // Comandos imediatos de 1 caractere ('C' = Calibrar, 'S' = Sweep)
+        // Comandos imediatos de 1 caractere ('C' = Calibrar, 'S' = Sweep completo)
         if (cmdIndex == 0 && (c == 'C' || c == 'c'))
         {
             currentState = STATE_CALIBRATION;
@@ -198,12 +221,13 @@ void processBluetoothCommands()
         if (cmdIndex == 0 && (c == 'S' || c == 's'))
         {
             measureMode = MODE_SWEEP;
+            abortSweep  = true;
             Serial.println(F("\n[BT] Modo VARREDURA (SWEEP) ativado!"));
             Serial1.println(F("STATUS,MODO_SWEEP"));
             continue;
         }
 
-        // Acumula comandos multi-caractere até '\n' (ex: "M,1,2\n")
+        // Acumula comandos multi-caractere até '\n' (ex: "M,1,2\n" ou "B,2\n")
         if (c == '\n')
         {
             cmdBuffer[cmdIndex] = '\0';
@@ -428,7 +452,7 @@ void loop()
     // ------------------------------------------
     abortSweep = false;
 
-    // A calibração sempre varre toda a matriz (4 x 8);
+    // A calibração sempre varre toda a matriz (4 x 5);
     // A medição varre tudo se estiver em MODE_SWEEP.
     if (currentState == STATE_CALIBRATION || measureMode == MODE_SWEEP)
     {
@@ -452,6 +476,17 @@ void loop()
             Serial.println(F(" CALIBRAÇÃO CONCLUÍDA! ENTRANDO EM MEDIÇÃO   "));
             Serial.println(F("=============================================\n"));
             Serial1.println(F("STATUS,CALIBRACAO_CONCLUIDA"));
+        }
+    }
+    else if (measureMode == MODE_COLUMN)
+    {
+        // Varre apenas as 4 linhas (MUX A) da coluna (MUX B) selecionada
+        for (uint8_t muxA = 0; muxA < 4; muxA++)
+        {
+            processBluetoothCommands();
+            if (abortSweep) break;
+
+            processCell(muxA, targetMuxB);
         }
     }
     else if (measureMode == MODE_SINGLE)
