@@ -152,9 +152,10 @@ class BluetoothMonitorApp:
             row2, text="Arduino Measure Target:", font=("Segoe UI", 9, "bold")
         ).pack(side=tk.LEFT, padx=(0, 6))
 
-        target_options = ["Sweep (All Cells)"] + [
-            f"M({r},{c})" for (r, c) in self.matrix_coords
-        ]
+        col_options = [f"Column {c + 1} (C{c})" for c in range(NUM_COLS)]
+        cell_options = [f"M({r},{c})" for (r, c) in self.matrix_coords]
+        target_options = ["Sweep (All Cells)"] + col_options + cell_options
+
         self.combo_target = ttk.Combobox(
             row2,
             values=target_options,
@@ -373,13 +374,27 @@ class BluetoothMonitorApp:
         self.tx_queue.put(command)
 
     def on_target_selected(self, _event=None):
-        """Handles dropdown selection to switch Arduino between full sweep and a single cell."""
+        """Handles dropdown selection to switch Arduino between full sweep, single column, or single cell."""
         selection = self.combo_target.get().strip()
 
         if selection == "Sweep (All Cells)":
             self.enqueue_serial_command("S\n")
             self.var_auto_follow.set(True)
             self._set_arduino_mode_state("Arduino Mode: Full Sweep (Requested)", "#1d4ed8")
+        elif selection.startswith("Column ") and "(C" in selection and selection.endswith(")"):
+            try:
+                col_str = selection.split("(C")[1][:-1]
+                col = int(col_str)
+                if 0 <= col < NUM_COLS:
+                    self.enqueue_serial_command(f"B,{col}\n")
+                    self.var_auto_follow.set(True)
+                    self.select_view_cell(0, col, manual=False)
+                    self._set_arduino_mode_state(
+                        f"Arduino Mode: Column {col + 1} (C{col}) (Requested)",
+                        "#0f766e",
+                    )
+            except ValueError:
+                pass
         elif selection.startswith("M(") and selection.endswith(")"):
             coords = selection[2:-1].split(",")
             if len(coords) == 2:
@@ -492,6 +507,16 @@ class BluetoothMonitorApp:
             self._set_arduino_mode_state("Arduino Mode: Measurement Ready", "#15803d")
         elif code == "MODO_SWEEP":
             self._set_arduino_mode_state("Arduino Mode: Full Sweep", "#1d4ed8")
+        elif code == "MODO_COLUNA" and len(parts) >= 3:
+            try:
+                col_idx = int(parts[2])
+                self._set_arduino_mode_state(
+                    f"Arduino Mode: Column {col_idx + 1} (C{col_idx})", "#0f766e"
+                )
+            except ValueError:
+                self._set_arduino_mode_state(
+                    f"Arduino Mode: Column C{parts[2]}", "#0f766e"
+                )
         elif code == "MODO_FIXO" and len(parts) >= 4:
             self._set_arduino_mode_state(
                 f"Arduino Mode: Single Cell M({parts[2]},{parts[3]})", "#15803d"
